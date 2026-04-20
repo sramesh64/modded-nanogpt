@@ -1233,11 +1233,17 @@ class GPT(nn.Module):
         self.bigram_embed = nn.Embedding(args.bigram_vocab_size, model_dim)
         nn.init.zeros_(self.bigram_embed.weight)
 
+        # Trigram hash embedding: mirrors bigram structure. Zero-init table so initial
+        # contribution is exactly zero (matches bigram bootstrap).
+        self.trigram_embed = nn.Embedding(args.trigram_vocab_size, model_dim)
+        nn.init.zeros_(self.trigram_embed.weight)
+
         self.post_lambdas = nn.Parameter(torch.ones(num_layers, 2))
 
-        # Per-layer injection coefficients for x0 and bigram
+        # Per-layer injection coefficients for x0, bigram, and trigram
         self.x0_lambdas = nn.Parameter(torch.zeros(num_layers))
         self.bigram_lambdas = nn.Parameter(0.05 * torch.ones(num_layers))
+        self.trigram_lambdas = nn.Parameter(0.05 * torch.ones(num_layers))
 
         # Per-sublayer residual scaling: [num_layers, 2] where [:,0]=attn, [:,1]=mlp
         # sqrt(1.1) per sublayer so cumulative per-layer scaling is 1.1
@@ -1259,7 +1265,7 @@ class GPT(nn.Module):
         for name, param in self.named_parameters():
             param.label = name.replace('.weight', '')
 
-    def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor, schedule_cfg: ForwardScheduleConfig):
+    def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor, trigram_input_seq: Tensor, schedule_cfg: ForwardScheduleConfig):
         assert input_seq.ndim == 1
 
         # ---- Schedule and layer topology ----
@@ -1281,6 +1287,7 @@ class GPT(nn.Module):
         post_lambdas_mlp  = self.post_lambdas[:, 1].bfloat16().unbind(0)
         x0_lambdas = self.x0_lambdas.bfloat16().unbind(0)
         bigram_lambdas = self.bigram_lambdas.bfloat16().unbind(0)
+        trigram_lambdas = self.trigram_lambdas.bfloat16().unbind(0)
         ag = self.attn_gate_bank.unbind(0)
         veg = self.ve_gate_bank.unbind(0)
         attn_gates = [*ag[:6], None, *ag[6:]]
@@ -1298,6 +1305,7 @@ class GPT(nn.Module):
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
         
         x0_bigram = self.bigram_embed(bigram_input_seq)[None]
+        x0_trigram = self.trigram_embed(trigram_input_seq)[None]
 
         # Value embeddings - always computed (not precomputed)
         ve = self.value_embeds.view(5, self.vocab_size, -1)[:, input_seq]
@@ -1310,12 +1318,15 @@ class GPT(nn.Module):
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0 = norm(x[None])
 
-        # Initialize residual stream with pre-layer-0 bigram injection
-        x = x + x0_bigram * bigram_lambdas[0]
+        # Initialize residual stream with pre-layer-0 bigram + trigram injection
+        x = x + x0_bigram * bigram_lambdas[0] + x0_trigram * trigram_lambdas[0]
 
-        # Precompute x0/bigram injection (added to attention output each layer)
-        # Layer 0: bigram already injected above, so only x0 component
-        x0_inject = (x0 * x0_lambdas[0],) + tuple(x0 * x0_lambdas[i] + x0_bigram * bigram_lambdas[i] for i in range(1, self.num_layers))
+        # Precompute x0/bigram/trigram injection (added to attention output each layer)
+        # Layer 0: bigram/trigram already injected above, so only x0 component
+        x0_inject = (x0 * x0_lambdas[0],) + tuple(
+            x0 * x0_lambdas[i] + x0_bigram * bigram_lambdas[i] + x0_trigram * trigram_lambdas[i]
+            for i in range(1, self.num_layers)
+        )
         skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(self.skip_gate(x0[..., :self.skip_gate.weight.size(-1)]))
         
         # ---- Transformer layers ----
@@ -1471,6 +1482,28 @@ def get_bigram_hash(x):
     out[1:] = torch.bitwise_xor(rand_int_1 * out[1:], rand_int_2 * out[:-1]) % mod
     return out
 
+
+def get_trigram_hash(x):
+    """
+    Computes trigram hash for each position using [t-2, t-1, t].
+    Multiplicative-XOR style matching get_bigram_hash (and DeepSeek Engram's "lightweight
+    multiplicative-XOR hash"). Positions 0 and 1 are mapped to the reserved index (vocab_size-1).
+    """
+    rand_int_1 = 36313
+    rand_int_2 = 27191
+    rand_int_3 = 17389
+    mod = args.trigram_vocab_size - 1
+    x = x.to(torch.int32)
+    out = torch.empty_like(x, pin_memory=True)
+    out.copy_(x)
+    out[0] = mod
+    out[1] = mod
+    out[2:] = torch.bitwise_xor(
+        torch.bitwise_xor(rand_int_1 * out[2:], rand_int_2 * out[1:-1]),
+        rand_int_3 * out[:-2]
+    ) % mod
+    return out
+
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, grad_accum_steps: int = 1, align_to_bos: bool = True):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -1536,6 +1569,7 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         _targets = _targets.to(dtype=torch.int64)
         _cum_lengths = _cum_lengths.to(dtype=torch.int32)
         _bigram_inputs = get_bigram_hash(_inputs)
+        _trigram_inputs = get_trigram_hash(_inputs)
 
         new_params = yield (
             _inputs.to(device="cuda", non_blocking=True),
@@ -1543,6 +1577,8 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
             _cum_lengths.to(device="cuda", non_blocking=True),
             _bigram_inputs.to(device="cuda", non_blocking=True),
             _bigram_inputs.numpy(),
+            _trigram_inputs.to(device="cuda", non_blocking=True),
+            _trigram_inputs.numpy(),
         )
 
         if new_params is not None:
@@ -1574,6 +1610,8 @@ class Hyperparameters:
     run_evals: bool = False  # run additional evaluations after training is completed
     # bigram hash embedding
     bigram_vocab_size: int = 50304 * 5
+    # trigram hash embedding (mirrors bigram, injected additively alongside)
+    trigram_vocab_size: int = 50304 * 5
 
 args = Hyperparameters()
 
@@ -1701,9 +1739,11 @@ class TrainingManager():
             "ve_gate_bank":   {"optim": "adam",    "comms": "replicated", "adam_betas": [0.9,  0.99]},
             "lm_head":        {"optim": "adam",    "comms": "sharded",    "adam_betas": [0.5,  0.95], "wd_mul": 150.},
             "bigram_embed":   {"optim": "adam",    "comms": "sharded_sparse", "adam_betas": [0.75, 0.95], "lr_mul": 75.,  "wd_mul": 5.0},
+            "trigram_embed":  {"optim": "adam",    "comms": "sharded_sparse", "adam_betas": [0.75, 0.95], "lr_mul": 75.,  "wd_mul": 5.0},
             "post_lambdas":   {"optim": "adam",    "comms": "replicated",     "adam_betas": [0.9,  0.95], "lr_mul": 1.0,  "wd_mul": 0.0},
             "x0_lambdas":     {"optim": "adam",    "comms": "replicated",     "adam_betas": [0.9,  0.95], "lr_mul": 1.0,  "wd_mul": 0.0},
             "bigram_lambdas": {"optim": "adam",    "comms": "replicated",     "adam_betas": [0.9,  0.95], "lr_mul": 1.0,  "wd_mul": 0.0},
+            "trigram_lambdas":{"optim": "adam",    "comms": "replicated",     "adam_betas": [0.9,  0.95], "lr_mul": 1.0,  "wd_mul": 0.0},
             "resid_lambdas":  {"optim": "adam",    "comms": "replicated",     "adam_betas": [0.9,  0.95], "lr_mul": 5.0,  "wd_mul": 0.0},
             "value_embeds":   {"optim": "adam",    "comms": "sharded",    "adam_betas": [0.75, 0.95], "lr_mul": 75.,  "wd_mul": 5.0},
             "embed":          {"optim": "adam",    "comms": "sharded",    "adam_betas": [0.5,  0.95], "wd_mul": 150.},
@@ -1712,8 +1752,8 @@ class TrainingManager():
         # - Process smaller/faster params first while large reduces complete
         # - lm_head must complete before embed sync (when tied)
         self.work_order = [
-            "scalars", "smear_gate", "skip_gate", "attn_gate_bank", "ve_gate_bank", "post_lambdas", "x0_lambdas", "bigram_lambdas", "resid_lambdas",  # Small, fast
-            "value_embeds", "bigram_embed",  # Medium
+            "scalars", "smear_gate", "skip_gate", "attn_gate_bank", "ve_gate_bank", "post_lambdas", "x0_lambdas", "bigram_lambdas", "trigram_lambdas", "resid_lambdas",  # Small, fast
+            "value_embeds", "bigram_embed", "trigram_embed",  # Medium
             "lm_head", "embed",   # lm_head must complete before embed sync (when tied)
             "qk_bank", "vo_bank", "mlp_bank",  # Large, polar express - process last to maximize overlap
         ]
@@ -1818,16 +1858,21 @@ class TrainingManager():
             self.sparse_counts_state = None
             # buffer we use for fast GPU uploads of send indexes
             self.send_idxes_buffer = torch.empty(args.bigram_vocab_size, dtype=torch.int32, pin_memory=True)
+            # trigram equivalents (separate mask/buffer/state; reused sparse_comms primitives)
+            self.trigram_row_update_mask = np.zeros(args.trigram_vocab_size, dtype=np.uint8)
+            self.trigram_sparse_counts_state = None
+            self.trigram_send_idxes_buffer = torch.empty(args.trigram_vocab_size, dtype=torch.int32, pin_memory=True)
 
 
     def get_state(self):
         return copy.deepcopy(self.optimizer.state_dict())
 
-    def sparse_index_update(self, step, bigram_indexes):
+    def sparse_index_update(self, step, bigram_indexes, trigram_indexes):
         if not _sparse_comms_active():
             return
 
         self.row_update_mask[bigram_indexes] = 1
+        self.trigram_row_update_mask[trigram_indexes] = 1
 
         if self._is_adam_step(step):
             with torch.no_grad():
@@ -1836,6 +1881,11 @@ class TrainingManager():
                     bigram_idx_np, args.bigram_vocab_size, rank, world_size, self.send_idxes_buffer
                 )
                 self.sparse_counts_state = (send_idxes, send_counts, recv_counts, recv_counts_fut)
+                trigram_idx_np = np.flatnonzero(self.trigram_row_update_mask).astype(np.int32)
+                t_send_idxes, t_send_counts, t_recv_counts, t_recv_counts_fut = sparse_comms_start(
+                    trigram_idx_np, args.trigram_vocab_size, rank, world_size, self.trigram_send_idxes_buffer
+                )
+                self.trigram_sparse_counts_state = (t_send_idxes, t_send_counts, t_recv_counts, t_recv_counts_fut)
 
     def sparse_index_share(self, step):
         if not _sparse_comms_active() or not self._is_adam_step(step):
@@ -1850,6 +1900,17 @@ class TrainingManager():
         self.optimizer._sparse_async_data[model.bigram_embed.weight] = sparse_state
 
         self.row_update_mask.fill(0)
+
+        # trigram: mirror bigram's pattern
+        t_send_idxes, t_send_counts, t_recv_counts, t_recv_counts_fut = self.trigram_sparse_counts_state
+        self.trigram_sparse_counts_state = None
+
+        t_recv_counts_fut.wait()
+        t_recv_idxes, t_sparse_state, t_idxes_fut = sparse_comms_share_indexes(t_send_idxes, t_send_counts, t_recv_counts)
+        self.optimizer._reduce_futures[model.trigram_embed.weight] = [t_idxes_fut, t_recv_idxes]
+        self.optimizer._sparse_async_data[model.trigram_embed.weight] = t_sparse_state
+
+        self.trigram_row_update_mask.fill(0)
 
 
         
@@ -1926,14 +1987,14 @@ for step in warmup_steps:
     training_manager.advance_schedule(step)
     model.eval()
     with torch.no_grad():
-        inputs, targets, cum_seqlens, bigram_inputs, _ = next(val_loader)
-        model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args()).mean()
+        inputs, targets, cum_seqlens, bigram_inputs, _, trigram_inputs, _ = next(val_loader)
+        model(inputs, targets, cum_seqlens, bigram_inputs, trigram_inputs, training_manager.get_forward_args()).mean()
     model.train()
     for idx in range(grad_accum_steps):
         send_args = training_manager.train_loader_send_args
-        inputs, targets, cum_seqlens, bigram_inputs, bigram_cpu = train_loader.send(send_args)
-        training_manager.sparse_index_update(step, bigram_cpu)
-        loss = model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args()).sum() * grad_scale
+        inputs, targets, cum_seqlens, bigram_inputs, bigram_cpu, trigram_inputs, trigram_cpu = train_loader.send(send_args)
+        training_manager.sparse_index_update(step, bigram_cpu, trigram_cpu)
+        loss = model(inputs, targets, cum_seqlens, bigram_inputs, trigram_inputs, training_manager.get_forward_args()).sum() * grad_scale
         training_manager.sparse_index_share(step)
         loss.backward()
         del loss
@@ -1975,8 +2036,8 @@ for step in range(train_steps + 1):
         val_loss = 0
         with torch.no_grad():
             for _ in range(val_steps):
-                inputs, targets, cum_seqlens, bigram_inputs, _ = next(val_loader)
-                val_loss += model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args()).mean()
+                inputs, targets, cum_seqlens, bigram_inputs, _, trigram_inputs, _ = next(val_loader)
+                val_loss += model(inputs, targets, cum_seqlens, bigram_inputs, trigram_inputs, training_manager.get_forward_args()).mean()
         val_loss /= val_steps
         del val_loader
         dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
@@ -1996,9 +2057,9 @@ for step in range(train_steps + 1):
 
     # --------------- TRAINING SECTION -----------------
     for idx in range(grad_accum_steps):
-        inputs, targets, cum_seqlens, bigram_inputs, bigram_cpu = train_loader.send(training_manager.train_loader_send_args)
-        training_manager.sparse_index_update(step, bigram_cpu)
-        loss = model(inputs, targets, cum_seqlens, bigram_inputs, training_manager.get_forward_args()).sum() * grad_scale
+        inputs, targets, cum_seqlens, bigram_inputs, bigram_cpu, trigram_inputs, trigram_cpu = train_loader.send(training_manager.train_loader_send_args)
+        training_manager.sparse_index_update(step, bigram_cpu, trigram_cpu)
+        loss = model(inputs, targets, cum_seqlens, bigram_inputs, trigram_inputs, training_manager.get_forward_args()).sum() * grad_scale
         training_manager.sparse_index_share(step)
         loss.backward()
         del loss
@@ -2011,10 +2072,11 @@ for step in range(train_steps + 1):
 if args.run_evals:
     model.eval()
     from evals import hellaswag
-    hellaswag.evaluate(model=model, 
-                       schedule_cfg=training_manager.get_forward_args(), 
+    hellaswag.evaluate(model=model,
+                       schedule_cfg=training_manager.get_forward_args(),
                        seq_len=args.val_batch_size // (grad_accum_steps * world_size),
-                       get_bigram_hash=get_bigram_hash, 
+                       get_bigram_hash=get_bigram_hash,
+                       get_trigram_hash=get_trigram_hash,
                        print0=print0)
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "

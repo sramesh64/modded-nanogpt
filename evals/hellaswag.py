@@ -121,13 +121,15 @@ def pack_tasks(raw_tasks: list[dict], seq_len: int) -> list[PackedHellaswagSeque
     return sequences
 
 
-def score_sequence(model, schedule_cfg, sequence: PackedHellaswagSequence, get_bigram_hash: Callable) -> tuple[int, int]:
+def score_sequence(model, schedule_cfg, sequence: PackedHellaswagSequence, get_bigram_hash: Callable, get_trigram_hash: Callable) -> tuple[int, int]:
     bigram_input_seq = get_bigram_hash(sequence.inputs).to(device="cuda")
-    loss_per_token = model(input_seq=sequence.inputs.to(device="cuda"), 
-                           target_seq=sequence.targets.to(device="cuda"), 
+    trigram_input_seq = get_trigram_hash(sequence.inputs).to(device="cuda")
+    loss_per_token = model(input_seq=sequence.inputs.to(device="cuda"),
+                           target_seq=sequence.targets.to(device="cuda"),
                            seqlens=sequence.doc_end_positions.to(device="cuda"),
                            schedule_cfg=schedule_cfg,
                            bigram_input_seq=bigram_input_seq,
+                           trigram_input_seq=trigram_input_seq,
                            )
 
     n_correct, n_count = 0, 0
@@ -149,12 +151,12 @@ def get_sequences_for_current_rank(seq_len: int) -> list[PackedHellaswagSequence
     return sequences
 
 
-def score_hellaswag(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable) -> tuple[int, int]:
+def score_hellaswag(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable, get_trigram_hash: Callable) -> tuple[int, int]:
     sequences = get_sequences_for_current_rank(seq_len=seq_len)
 
     n_correct, n_count = 0, 0
     for sequence in sequences:
-        _correct, _count = score_sequence(model, schedule_cfg, sequence, get_bigram_hash)
+        _correct, _count = score_sequence(model, schedule_cfg, sequence, get_bigram_hash, get_trigram_hash)
         n_correct += _correct
         n_count += _count
 
@@ -168,7 +170,7 @@ def score_hellaswag(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable
     return n_correct, n_count
     
 
-def evaluate(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable, print0: Callable):
+def evaluate(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable, get_trigram_hash: Callable, print0: Callable):
     """Calculates and prints accuracy of `model` on 10042 HellaSwag validation tasks.
     
     This function takes:
@@ -186,7 +188,7 @@ def evaluate(model, schedule_cfg, seq_len: int, get_bigram_hash: Callable, print
 
     model.eval()
     with torch.inference_mode():
-        n_correct, n_count = score_hellaswag(model, schedule_cfg, seq_len, get_bigram_hash)
+        n_correct, n_count = score_hellaswag(model, schedule_cfg, seq_len, get_bigram_hash, get_trigram_hash)
         accuracy = n_correct / n_count
 
     torch.cuda.synchronize()
